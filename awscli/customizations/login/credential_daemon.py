@@ -45,6 +45,7 @@ from awscli.customizations.credential_daemon.command import (
 from awscli.customizations.credential_daemon.messages import (
     CREDENTIAL_DAEMON,
     DAEMON_UNAVAILABLE_ERRORS,
+    command_arg,
     confirm_delete_leftover,
     confirm_session_overwrite,
     copy_not_cleared_message,
@@ -124,6 +125,14 @@ _REGION_NAME = re.compile(r'(?=.{1,63}$)[a-z0-9]+(?:-[a-z0-9]+)+')
 ACCOUNT_CREATED = (
     'Your new account was created. To sign in to it with another profile: '
     'aws login --profile NEW_PROFILE'
+)
+_ACCOUNT_CREATED_AFTER_ERROR = (
+    'Your new account was created. Once the error is fixed, sign in to it: '
+    'aws login --profile {profile}'
+)
+_ACCOUNT_CREATED_STOPPED = (
+    'Your new account was created. To sign in to it: '
+    'aws login --profile {profile}'
 )
 
 # The aws login provider field that carries the OIDC prompt to Sign-In,
@@ -473,10 +482,14 @@ class DaemonSignIn(CredentialDaemonCommandSupport, SignInBackend):
         principal = result_principal(signed_in.result) or (
             strip_control_characters(name)
         )
+        # The identity question keeps the profile as it was, so its note
+        # says to use another profile.
+        asked = True
         try:
             if not pending.accept():
-                self._note_account_created(request)
+                self._note_account_created(request, ACCOUNT_CREATED)
                 return SignInResult(ok=False, exit_code=self.exit_code)
+            asked = False
             self._check_new_credential(
                 client, profile_name, signed_in, old_session
             )
@@ -492,16 +505,18 @@ class DaemonSignIn(CredentialDaemonCommandSupport, SignInBackend):
             if not creates_account(request):
                 raise
             # The error is printed after the command stops, so the note
-            # goes at its end. For example, a credential the credential
-            # daemon can't return yet ends with the note, since the account
-            # exists and aws login can sign in to it.
-            raise ConfigurationError(f'{e}\n{ACCOUNT_CREATED}') from e
+            # goes at its end.
+            note = ACCOUNT_CREATED if asked else _ACCOUNT_CREATED_AFTER_ERROR
+            raise ConfigurationError(
+                f'{e}{_account_created_line(request, note)}'
+            ) from e
         except BaseException:
             self._clear_if_pending(
                 pending, profile_name, name, signed_in.others
             )
             # For example, Ctrl-C at the identity question.
-            self._note_account_created(request, sys.stderr)
+            note = ACCOUNT_CREATED if asked else _ACCOUNT_CREATED_STOPPED
+            self._note_account_created(request, note, sys.stderr)
             raise
 
         self._signed_in = _SignedIn(
@@ -580,7 +595,7 @@ class DaemonSignIn(CredentialDaemonCommandSupport, SignInBackend):
                 self._command, profile_name, 'Access Key'
             )
 
-    def write_failed(self, request):
+    def write_failed(self, request, error):
         """The profile write failed: sign out a credential that wasn't in
         use before."""
         signed_in = self._signed_in
@@ -591,17 +606,23 @@ class DaemonSignIn(CredentialDaemonCommandSupport, SignInBackend):
             signed_in.others,
         )
         # The command re-raises the write's own error after this, so the
-        # note comes before it.
-        self._note_account_created(request, sys.stderr)
+        # note comes before it. Ctrl-C at the region prompt has no error.
+        stopped = isinstance(error, (KeyboardInterrupt, EOFError))
+        self._note_account_created(
+            request,
+            _ACCOUNT_CREATED_STOPPED
+            if stopped
+            else _ACCOUNT_CREATED_AFTER_ERROR,
+            sys.stderr,
+        )
 
     @staticmethod
-    def _note_account_created(request, stream=None):
+    def _note_account_created(request, note, stream=None):
         """Say that signup created an account, when it stopped after the
         sign-in without pointing the profile at it."""
-        if creates_account(request):
-            # For example, a no to the identity question: the account
-            # exists, and aws login signs in to it.
-            uni_print(f'{ACCOUNT_CREATED}\n', stream)
+        line = _account_created_line(request, note)
+        if line:
+            uni_print(f'{line.lstrip()}\n', stream)
 
     def after_write(self, request, result):
         signed_in = self._signed_in
@@ -682,6 +703,11 @@ class DaemonSignIn(CredentialDaemonCommandSupport, SignInBackend):
             or not name.startswith(LOGIN_TAG)
             or principal is None
         ):
+            # The bootstrap returned, so a signup created the account even
+            # though its reply can't be used.
+            created = _account_created_line(
+                request, _ACCOUNT_CREATED_AFTER_ERROR
+            )
             raise CredentialDaemonProtocolError(
                 error_msg=(
                     f'The {CREDENTIAL_DAEMON} didn\'t '
@@ -689,10 +715,7 @@ class DaemonSignIn(CredentialDaemonCommandSupport, SignInBackend):
                     f'credential name and identity. Update it. Profile '
                     f'\'{profile_name}\' wasn\'t changed.'
                     f'{self._clear_unexpected_name(client, rows, name)}'
-                    # The bootstrap returned, so a signup created the
-                    # account even though its reply can't be used: the
-                    # note goes at the end, and aws login signs in to it.
-                    f'{_account_created_line(request)}'
+                    f'{created}'
                 )
             )
         # The bootstrap kept the credential's tags; add the CLI's.
@@ -971,10 +994,12 @@ class _ToStoredName:
         return False
 
 
-def _account_created_line(request):
-    """The line that ends an error when signup created an account but
-    stopped before the profile used it, or '' otherwise."""
-    return f'\n{ACCOUNT_CREATED}' if creates_account(request) else ''
+def _account_created_line(request, note):
+    """``note`` for the request's profile on a new line, or '' when the
+    request didn't create an account."""
+    if not creates_account(request):
+        return ''
+    return '\n' + note.format(profile=command_arg(request.profile_name))
 
 
 def _holds_access_keys(rows, name):

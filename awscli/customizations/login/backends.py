@@ -88,10 +88,9 @@ class SignInBackend:
         """
         raise NotImplementedError('sign_in')
 
-    def write_failed(self, request):
-        """Called when the profile write fails after a sign-in that
-        returned ok. Undo anything that is no use without the write; the
-        command re-raises the error after it."""
+    def write_failed(self, request, error):
+        """The profile write after an ok sign-in raised ``error``, which the
+        command re-raises after this. Undo what's no use without the write."""
 
     def after_write(self, request, result):
         """Called after the profile is written. Say what changed.

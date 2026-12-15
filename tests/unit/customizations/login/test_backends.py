@@ -31,7 +31,7 @@ class FakeSignIn(SignInBackend):
         self.request = request
         return self.result
 
-    def write_failed(self, request):
+    def write_failed(self, request, error):
         self.calls.append('write_failed')
 
     def after_write(self, request, result):

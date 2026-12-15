@@ -153,8 +153,8 @@ class LoginCommand(BasicCommand):
                 request.profile_name, request.region, result.home_region
             )
             self._write_profile(request.profile_name, values, profile_region)
-        except BaseException:
-            backend.write_failed(request)
+        except BaseException as e:
+            backend.write_failed(request, e)
             raise
 
         # Also clears what the profile left, at its place in the output.

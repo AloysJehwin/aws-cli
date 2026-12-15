@@ -3898,10 +3898,18 @@ class TestSignup:
         )
 
 
+CREATED = 'Your new account was created.'
+# At the identity question, which keeps the profile on its old identity.
 ACCOUNT_CREATED = (
-    'Your new account was created. To sign in to it with another profile: '
+    f'{CREATED} To sign in to it with another profile: '
     'aws login --profile NEW_PROFILE'
 )
+# After an error the profile isn't at fault, so it's the one to sign in.
+CREATED_AFTER_ERROR = (
+    f'{CREATED} Once the error is fixed, sign in to it: '
+    'aws login --profile dev'
+)
+CREATED_STOPPED = f'{CREATED} To sign in to it: aws login --profile dev'
 
 
 class TestSignupStopsAfterTheAccountIsCreated:
@@ -3949,8 +3957,8 @@ class TestSignupStopsAfterTheAccountIsCreated:
             self.run(fake, command_class, storage_answer=True)
         message = str(e.value)
         assert message.startswith('Signed in, but the credential daemon')
-        assert (ACCOUNT_CREATED in message) is noted
-        assert message.endswith(f'\n{ACCOUNT_CREATED}') is noted
+        assert (CREATED in message) is noted
+        assert message.endswith(f'\n{CREATED_AFTER_ERROR}') is noted
 
     @pytest.mark.parametrize(
         'command_class, noted', [(SignupCommand, True), (LoginCommand, False)]
@@ -4008,19 +4016,54 @@ class TestSignupStopsAfterTheAccountIsCreated:
     @pytest.mark.parametrize(
         'command_class, noted', [(SignupCommand, True), (LoginCommand, False)]
     )
+    @pytest.mark.parametrize(
+        'error, note',
+        [
+            # Another profile writes the same file, so it's the error to fix.
+            (PermissionError('Permission denied'), CREATED_AFTER_ERROR),
+            # No error to fix.
+            (KeyboardInterrupt(), CREATED_STOPPED),
+            (EOFError(), CREATED_STOPPED),
+        ],
+    )
     def test_a_failed_profile_write(
-        self, fake, aws_dir, browser, capsys, command_class, noted
+        self, fake, aws_dir, browser, capsys, command_class, noted, error, note
     ):
         with (
             mock.patch.object(
-                ConfigFileWriter,
-                'update_config',
-                side_effect=PermissionError('Permission denied'),
+                ConfigFileWriter, 'update_config', side_effect=error
             ),
-            pytest.raises(PermissionError),
+            pytest.raises(type(error)),
         ):
             self.run(fake, command_class, storage_answer=True)
-        assert (ACCOUNT_CREATED in capsys.readouterr().err) is noted
+        err = capsys.readouterr().err
+        assert (CREATED in err) is noted
+        assert (f'{note}\n' in err) is noted
+
+    def test_ctrl_c_after_the_identity_question(
+        self, fake, aws_dir, browser, capsys
+    ):
+        # Ctrl-C while the CLI checks the new credential: nothing to fix.
+        with (
+            mock.patch.object(
+                CredentialDaemonClient,
+                'get_credentials',
+                side_effect=KeyboardInterrupt,
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            self.run(fake, SignupCommand, storage_answer=True)
+        err = capsys.readouterr().err
+        assert err.endswith(f'{CREATED_STOPPED}\n')
+        assert 'NEW_PROFILE' not in err
+
+    def test_the_profile_is_quoted_for_the_shell(self, fake, aws_dir, browser):
+        fake.fail_next('credential/get', 'CREDENTIAL_NOT_FOUND')
+        with pytest.raises(ConfigurationError) as e:
+            self.run(
+                fake, SignupCommand, storage_answer=True, profile='my dev'
+            )
+        assert str(e.value).endswith("aws login --profile 'my dev'")
 
     @pytest.mark.parametrize(
         'command_class, noted', [(SignupCommand, True), (LoginCommand, False)]
@@ -4046,10 +4089,10 @@ class TestSignupStopsAfterTheAccountIsCreated:
             self.run(fake, command_class, storage_answer=True)
         message = str(e.value)
         assert 'valid aws login credential name and identity' in message
-        assert (ACCOUNT_CREATED in message) is noted
-        assert message.endswith(f'\n{ACCOUNT_CREATED}') is noted
+        assert (CREATED in message) is noted
+        assert message.endswith(f'\n{CREATED_AFTER_ERROR}') is noted
         out, err = capsys.readouterr()
-        assert ACCOUNT_CREATED not in out + err
+        assert CREATED not in out + err
         assert 'credential_daemon' not in read_config(aws_dir)
 
     def test_an_error_inside_the_sign_in_says_nothing_new(
@@ -4060,9 +4103,9 @@ class TestSignupStopsAfterTheAccountIsCreated:
         fake.fail_next('credential/bootstrap', 'INTERNAL', 'busy')
         with pytest.raises(CredentialDaemonError) as e:
             self.run(fake, SignupCommand, storage_answer=True)
-        assert ACCOUNT_CREATED not in str(e.value)
+        assert CREATED not in str(e.value)
         out, err = capsys.readouterr()
-        assert ACCOUNT_CREATED not in out + err
+        assert CREATED not in out + err
 
     def test_files_say_nothing_new(self, fake, aws_dir, capsys):
         # A no to the overwrite question with files: as before.
@@ -4083,7 +4126,7 @@ class TestSignupStopsAfterTheAccountIsCreated:
         ):
             self.run(fake, SignupCommand)
         out, err = capsys.readouterr()
-        assert ACCOUNT_CREATED not in out + err
+        assert CREATED not in out + err
 
 
 class TestRegionThroughTheDaemon:
